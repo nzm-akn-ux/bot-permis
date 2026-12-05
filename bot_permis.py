@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Bot Telegram - Alertes rendez-vous examen theorique (centre ACT Evere / Bruxelles)
+Bot Telegram - Alertes rendez-vous EXAMEN THEORIQUE PERMIS B (centre ACT Evere / Bruxelles)
 Version GitHub Actions : GitHub lance ce script toutes les ~5 minutes, 24h/24.
 
-A chaque lancement :
-  1. verifie https://examen.autocontrole.be/
-  2. t'envoie une alerte si des places s'ouvrent ou si de nouvelles dates apparaissent
-  3. t'envoie "Toujours rien" une fois par heure
-  4. repond a tes messages (ex: "alors?")
+Le site examen.autocontrole.be demande d'abord la date d'expiration de la carte
+d'identite, puis affiche les types d'examen. Le bot fait le meme chemin et
+regarde UNIQUEMENT la carte "Cat. B - AM - A1 - A2 - A".
 
-Le token et le chat_id ne sont PAS dans ce fichier : ils sont dans les
-"Secrets" du depot GitHub (TELEGRAM_TOKEN et TELEGRAM_CHAT_ID).
+Secrets a mettre dans GitHub (Settings > Secrets and variables > Actions) :
+  TELEGRAM_TOKEN     token du bot (BotFather)
+  TELEGRAM_CHAT_ID   ton chat_id
+  ID_EXPIRATION      date d'expiration de ta carte d'identite, format JJ/MM/AAAA
 """
 
-import hashlib
+import http.cookiejar
 import json
 import os
 import re
@@ -29,7 +29,8 @@ from zoneinfo import ZoneInfo
 # =====================================================================
 # REGLAGES
 # =====================================================================
-URL_A_SURVEILLER = "https://examen.autocontrole.be/"
+BASE = "https://examen.autocontrole.be"
+LIEN_RESERVATION = BASE + "/"
 TOUJOURS_RIEN_MINUTES = 60        # message "toujours rien" toutes les X minutes (0 = jamais)
 TOUJOURS_RIEN_SILENCIEUX = False  # True = sans sonnerie
 ERREURS_AVANT_ALERTE = 3          # nb de verifications ratees d'affilee avant de te prevenir
@@ -37,14 +38,18 @@ ERREURS_AVANT_ALERTE = 3          # nb de verifications ratees d'affilee avant d
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+ID_EXPIRATION = os.environ.get("ID_EXPIRATION", "").strip()
 
+# Phrases "complet" (FR + NL), en minuscules
 MARQUEURS_COMPLET = [
-    "geen beschikbare plaatsen",
     "plus de places disponibles",
-    "pas de places disponibles",
     "plus de place disponible",
-    "aucune place disponible",
+    "pas de places disponibles",
+    "geen beschikbare plaatsen",
+    "geen plaatsen meer beschikbaar",
 ]
+# Texte du bouton quand on peut reserver (FR + NL)
+MARQUEURS_OUVERT = ["sélectionner", "selectionner", "selecteren", "selecteer", "kiezen"]
 
 FICHIER_ETAT = Path(__file__).with_name("etat_bot.json")
 FUSEAU = ZoneInfo("Europe/Brussels")
@@ -52,7 +57,6 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
-REGEX_DATE = re.compile(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](20\d{2})\b")
 
 
 def maintenant():
@@ -64,17 +68,26 @@ def log(msg):
 
 
 # ---------------------------------------------------------------------
-# Lecture de la page
+# Lecture des pages
 # ---------------------------------------------------------------------
-class ExtracteurTexte(HTMLParser):
+class Lecteur(HTMLParser):
+    """Recupere le texte visible + les champs <input> d'une page."""
+
     def __init__(self):
         super().__init__()
         self.morceaux = []
+        self.inputs = {}
         self._ignore = 0
 
     def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
         if tag in ("script", "style", "noscript"):
             self._ignore += 1
+        elif tag == "input":
+            if a.get("name"):
+                self.inputs[a["name"]] = a.get("value", "")
+            if a.get("type") in ("submit", "button") and a.get("value"):
+                self.morceaux.append(a["value"])
 
     def handle_endtag(self, tag):
         if tag in ("script", "style", "noscript") and self._ignore:
@@ -87,26 +100,76 @@ class ExtracteurTexte(HTMLParser):
                 self.morceaux.append(t)
 
 
-def texte_visible(html):
-    p = ExtracteurTexte()
+def lire(html):
+    p = Lecteur()
     p.feed(html)
-    return "\n".join(p.morceaux)
+    return "\n".join(p.morceaux), p.inputs
 
 
-def telecharger(url):
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept-Language": "fr-BE,fr;q=0.9,nl;q=0.8"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode(r.headers.get_content_charset() or "utf-8", errors="replace")
+def nouvelle_session():
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener.addheaders = [
+        ("User-Agent", USER_AGENT),
+        ("Accept-Language", "fr-BE,fr;q=0.9"),
+    ]
+    return opener
 
 
-def extraire_dates(texte):
-    dates = set()
-    for j, m, a in REGEX_DATE.findall(texte):
-        dates.add(f"{int(j):02d}/{int(m):02d}/{a}")
-    return sorted(dates, key=lambda d: (d[6:], d[3:5], d[:2]))
+def ouvrir(opener, url, data=None):
+    if data is not None:
+        data = urllib.parse.urlencode(data).encode()
+    with opener.open(url, data=data, timeout=30) as r:
+        html = r.read().decode(r.headers.get_content_charset() or "utf-8", errors="replace")
+        return html, r.geturl()
+
+
+def page_types_examen():
+    """Fait le chemin du site jusqu'a la page avec les cartes d'examen. Retourne son texte."""
+    s = nouvelle_session()
+    # 1. passer le site en francais
+    ouvrir(s, BASE + "/Language/ChooseLanguage?culture=fr-BE&url=%2F")
+    # 2. page d'accueil -> jeton du formulaire
+    html, _ = ouvrir(s, BASE + "/")
+    _, inputs = lire(html)
+    jeton = inputs.get("__RequestVerificationToken")
+    if not jeton:
+        raise RuntimeError("jeton du formulaire introuvable sur la page d'accueil (le site a change ?)")
+    # 3. "Afspraak maken / Prendre rendez-vous" + date d'expiration de la carte d'identite
+    html, url = ouvrir(s, BASE + "/Home/CheckId", {
+        "__RequestVerificationToken": jeton,
+        "ExpirationDate": ID_EXPIRATION,
+    })
+    texte, _ = lire(html)
+    if "SelectExamType" not in url:
+        try:  # au cas ou la redirection ne se fait pas automatiquement
+            html, url = ouvrir(s, BASE + "/Home/SelectExamType")
+            texte, _ = lire(html)
+        except Exception:
+            pass
+    return texte, url
+
+
+def carte_permis_b(texte):
+    """Isole le texte de la carte 'Cat. B - AM - A1 - A2 - A'."""
+    debut = re.search(r"Cat\.?\s*B\s*-\s*AM", texte)
+    if not debut:
+        return None
+    suite = texte[debut.end():]
+    fin = re.search(r"Cat\.?\s*C1?\s*-", suite)
+    return texte[debut.start(): debut.end() + (fin.start() if fin else 600)]
+
+
+def statut_permis_b(texte):
+    carte = carte_permis_b(texte)
+    if carte is None:
+        return "inconnu", None
+    bas = carte.lower()
+    if any(m in bas for m in MARQUEURS_COMPLET):
+        return "complet", carte
+    if any(m in bas for m in MARQUEURS_OUVERT):
+        return "ouvert", carte
+    return "inconnu", carte
 
 
 # ---------------------------------------------------------------------
@@ -151,59 +214,41 @@ def sauver_etat(etat):
 # ---------------------------------------------------------------------
 # Logique
 # ---------------------------------------------------------------------
-def analyser(texte, etat):
-    """Compare la page avec la verification precedente. Retourne la liste des alertes."""
-    bas = texte.lower()
-    complet = any(m in bas for m in MARQUEURS_COMPLET)
-    dates = extraire_dates(texte)
-    empreinte = hashlib.sha256(texte.encode()).hexdigest()
+def analyser(statut, carte, texte_page, etat):
+    """Compare avec la verification precedente. Retourne la liste des alertes."""
+    avant = etat.get("permis_b")
     messages = []
 
-    if "empreinte" not in etat:
-        if not complet:
-            messages.append(
-                "Le message 'plus de places' n'est PAS affiche sur la page.\n"
-                "Il y a peut-etre des places : va verifier !\n" + URL_A_SURVEILLER
-            )
-    else:
-        etait_complet = etat.get("complet", True)
-        nouvelles_dates = [d for d in dates if d not in set(etat.get("dates", []))]
+    if statut == "ouvert" and avant != "ouvert":
+        messages.append(
+            "🚨 PLACES DISPONIBLES - examen theorique PERMIS B (Evere) !\n"
+            "Reserve vite : " + LIEN_RESERVATION + "\n"
+            "(Prendre rendez-vous > date de ta carte d'identite > Cat. B > Selectionner)"
+        )
+    elif statut == "complet" and avant == "ouvert":
+        messages.append("Le permis B est de nouveau complet.")
+    elif statut == "inconnu" and avant != "inconnu":
+        extrait = carte if carte else texte_page[:700]
+        messages.append(
+            "⚠️ Je n'arrive pas a lire la carte du permis B (le site a peut-etre change).\n"
+            "Va verifier toi-meme : " + LIEN_RESERVATION + "\n\nCe que je vois :\n" + extrait[:700]
+        )
 
-        if etait_complet and not complet:
-            msg = "🚨 PLANNING OUVERT - examen theorique (Evere) !\nReserve vite : " + URL_A_SURVEILLER
-            if dates:
-                msg += "\n\nDates visibles :\n" + "\n".join("• " + d for d in dates)
-            messages.append(msg)
-        elif not complet and nouvelles_dates:
-            messages.append(
-                "📅 Nouvelles dates disponibles :\n"
-                + "\n".join("• " + d for d in nouvelles_dates)
-                + "\n\n" + URL_A_SURVEILLER
-            )
-        elif not etait_complet and complet:
-            messages.append("Le planning est de nouveau complet.")
-        elif empreinte != etat.get("empreinte") and not complet:
-            messages.append("ℹ️ La page a change :\n\n" + texte[:600] + "\n\n" + URL_A_SURVEILLER)
-
-    etat.update({
-        "complet": complet,
-        "dates": dates,
-        "empreinte": empreinte,
-        "derniere_verif": maintenant().strftime("%H:%M"),
-    })
+    etat["permis_b"] = statut
+    etat["derniere_verif"] = maintenant().strftime("%H:%M")
     return messages
 
 
-def statut(etat):
-    if "empreinte" not in etat:
+def statut_texte(etat):
+    if "permis_b" not in etat:
         return "Je n'ai pas encore pu verifier la page, reessaie dans quelques minutes."
     heure = etat.get("derniere_verif", "?")
-    if etat.get("complet", True):
-        return f"😴 Toujours rien (derniere verification a {heure}). Je continue de surveiller."
-    msg = f"🚨 Le planning est OUVERT (verifie a {heure}) !\nReserve vite : {URL_A_SURVEILLER}"
-    if etat.get("dates"):
-        msg += "\n\nDates visibles :\n" + "\n".join("• " + d for d in etat["dates"])
-    return msg
+    s = etat["permis_b"]
+    if s == "complet":
+        return f"😴 Toujours rien pour le permis B (derniere verification a {heure}). Je continue de surveiller."
+    if s == "ouvert":
+        return f"🚨 Il y a des PLACES pour le permis B (verifie a {heure}) !\nReserve vite : {LIEN_RESERVATION}"
+    return f"⚠️ Je n'arrive pas a lire la page (verifie a {heure}). Va voir : {LIEN_RESERVATION}"
 
 
 def repondre_aux_messages(etat):
@@ -223,8 +268,8 @@ def repondre_aux_messages(etat):
             continue  # on ne repond qu'a toi
         if msg.get("text") and not deja_repondu:
             log(f"Message recu : {msg['text'][:40]}")
-            envoyer(statut(etat))
-            deja_repondu = True  # une seule reponse meme si tu as envoye plusieurs messages
+            envoyer(statut_texte(etat))
+            deja_repondu = True
 
 
 def une_verification():
@@ -233,32 +278,44 @@ def une_verification():
 
     etat = charger_etat()
 
-    if not etat.get("demarre"):
-        envoyer("✅ Bot permis demarre sur GitHub : je surveille 24h/24, meme quand ton Mac est eteint.")
-        etat["demarre"] = True
+    if not re.fullmatch(r"\d{2}/\d{2}/\d{4}", ID_EXPIRATION):
+        if not etat.get("alerte_id"):
+            envoyer("⚠️ Il manque le secret ID_EXPIRATION dans GitHub (date d'expiration de ta "
+                    "carte d'identite, format JJ/MM/AAAA). Sans lui je ne peux pas voir les places.")
+            etat["alerte_id"] = True
+        repondre_aux_messages(etat)
+        sauver_etat(etat)
+        sys.exit("ID_EXPIRATION manquant ou mal ecrit (format JJ/MM/AAAA).")
+    etat.pop("alerte_id", None)
+
+    if etat.get("version") != 2:
+        envoyer("✅ Bot permis demarre sur GitHub : je surveille l'examen theorique PERMIS B 24h/24, "
+                "meme quand ton Mac est eteint.")
+        etat = {"version": 2, "offset": etat.get("offset")}
 
     messages = []
     try:
-        texte = texte_visible(telecharger(URL_A_SURVEILLER))
-        messages = analyser(texte, etat)
+        texte, url = page_types_examen()
+        statut, carte = statut_permis_b(texte)
+        messages = analyser(statut, carte, texte, etat)
         for m in messages:
             envoyer(m)
-        log("Complet." if etat["complet"] else f"PAS complet - dates : {etat['dates'] or 'aucune'}")
+        log(f"Permis B : {statut} (page : {url})")
         etat["erreurs"] = 0
     except Exception as e:
         etat["erreurs"] = etat.get("erreurs", 0) + 1
         log(f"Erreur pendant la verification : {e}")
         if etat["erreurs"] == ERREURS_AVANT_ALERTE:
-            envoyer(f"⚠️ Je n'arrive plus a lire la page depuis {ERREURS_AVANT_ALERTE} essais.\nErreur : {e}")
+            envoyer(f"⚠️ Je n'arrive plus a lire le site depuis {ERREURS_AVANT_ALERTE} essais.\nErreur : {e}")
 
     if (
         TOUJOURS_RIEN_MINUTES > 0
-        and etat.get("complet", False)
+        and etat.get("permis_b") == "complet"
         and not messages
         and time.time() - etat.get("dernier_rien", 0) >= TOUJOURS_RIEN_MINUTES * 60 - 90
     ):
         envoyer(
-            f"😴 Toujours rien a {maintenant():%H:%M} - je continue de surveiller.",
+            f"😴 Toujours rien pour le permis B a {maintenant():%H:%M} - je continue de surveiller.",
             silencieux=TOUJOURS_RIEN_SILENCIEUX,
         )
         etat["dernier_rien"] = time.time()
