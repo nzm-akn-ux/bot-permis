@@ -38,7 +38,32 @@ ERREURS_AVANT_ALERTE = 3          # nb de verifications ratees d'affilee avant d
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-ID_EXPIRATION = os.environ.get("ID_EXPIRATION", "").strip()
+ID_EXPIRATION_BRUT = os.environ.get("ID_EXPIRATION", "")
+
+
+def normaliser_date(brut):
+    """Accepte 5/3/2031, 05-03-2031, 05.03.2031, 05 03 2031, 05/03/31... -> '05/03/2031'."""
+    morceaux = re.findall(r"\d+", brut or "")
+    if len(morceaux) != 3:
+        return ""
+    j, m, a = (int(x) for x in morceaux)
+    if j > 1900:  # format 2031-03-05
+        j, a = a, j
+    if a < 100:
+        a += 2000
+    if not (1 <= j <= 31 and 1 <= m <= 12 and 1900 <= a <= 2100):
+        return ""
+    return f"{j:02d}/{m:02d}/{a}"
+
+
+def forme(brut):
+    """Montre la forme de ce qui a ete tape sans reveler la valeur (chiffres -> 9, lettres -> A)."""
+    if not brut:
+        return "(vide)"
+    return "'" + re.sub(r"[^\W\d_]", "A", re.sub(r"\d", "9", brut)) + "'"
+
+
+ID_EXPIRATION = normaliser_date(ID_EXPIRATION_BRUT)
 
 # Phrases "complet" (FR + NL), en minuscules
 MARQUEURS_COMPLET = [
@@ -278,14 +303,15 @@ def une_verification():
 
     etat = charger_etat()
 
-    if not re.fullmatch(r"\d{2}/\d{2}/\d{4}", ID_EXPIRATION):
+    if not ID_EXPIRATION:
         if not etat.get("alerte_id"):
-            envoyer("⚠️ Il manque le secret ID_EXPIRATION dans GitHub (date d'expiration de ta "
-                    "carte d'identite, format JJ/MM/AAAA). Sans lui je ne peux pas voir les places.")
+            envoyer("⚠️ Le secret ID_EXPIRATION (date d'expiration de ta carte d'identite) est vide ou "
+                    f"illisible. Forme recue : {forme(ID_EXPIRATION_BRUT)} - attendu : 99/99/9999.")
             etat["alerte_id"] = True
         repondre_aux_messages(etat)
         sauver_etat(etat)
-        sys.exit("ID_EXPIRATION manquant ou mal ecrit (format JJ/MM/AAAA).")
+        sys.exit(f"ID_EXPIRATION vide ou illisible. Forme recue : {forme(ID_EXPIRATION_BRUT)} "
+                 "(9 = chiffre, A = lettre). Attendu : 99/99/9999")
     etat.pop("alerte_id", None)
 
     if etat.get("version") != 2:
